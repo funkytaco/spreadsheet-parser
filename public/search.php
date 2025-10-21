@@ -161,6 +161,129 @@ function generateFirewallCopyCommands($searchResults, $firewallRules) {
     return $commands;
 }
 
+/**
+ * Generate Ansible playbook for adding firewall rules
+ */
+function generateAnsiblePlaybook($searchResults, $firewallRules) {
+    // Create a map of IP -> rules
+    $rulesByIP = [];
+    foreach ($firewallRules as $rule) {
+        $rulesByIP[$rule['source_ip']][] = $rule;
+    }
+
+    // Collect target IPs and their rules to add
+    $targetIPsWithRules = [];
+
+    foreach ($searchResults as $result) {
+        $ipsInRow = [];
+        foreach ($result['row_data'] as $cellValue) {
+            $cellValue = trim((string)$cellValue);
+            if (isIPv4($cellValue)) {
+                $ipsInRow[] = $cellValue;
+            }
+        }
+
+        if (count($ipsInRow) < 2) {
+            continue;
+        }
+
+        $ipsWithRules = [];
+        $ipsWithoutRules = [];
+
+        foreach ($ipsInRow as $ip) {
+            if (isset($rulesByIP[$ip]) && !empty($rulesByIP[$ip])) {
+                $ipsWithRules[] = $ip;
+            } else {
+                $ipsWithoutRules[] = $ip;
+            }
+        }
+
+        if (empty($ipsWithRules) || empty($ipsWithoutRules)) {
+            continue;
+        }
+
+        // For each target IP, copy rules from source IPs
+        foreach ($ipsWithoutRules as $targetIP) {
+            foreach ($ipsWithRules as $sourceIP) {
+                foreach ($rulesByIP[$sourceIP] as $rule) {
+                    $targetIPsWithRules[$targetIP][] = [
+                        'zone' => $rule['zone'],
+                        'port' => $rule['port'],
+                        'protocol' => strtolower($rule['protocol']),
+                        'action' => strtolower($rule['action'])
+                    ];
+                }
+            }
+        }
+    }
+
+    // Return empty if no rules to add
+    if (empty($targetIPsWithRules)) {
+        return '';
+    }
+
+    // Get zone from first rule (assuming all same zone)
+    $zone = 'ushr';
+    if (!empty($firewallRules)) {
+        $zone = $firewallRules[0]['zone'];
+    }
+
+    // Build playbook
+    $playbook = "---\n";
+    $playbook .= "- name: Manage firewall rich rules for zone {$zone}\n";
+    $playbook .= "  hosts: all\n";
+    $playbook .= "  become: yes\n";
+    $playbook .= "  tasks:\n\n";
+
+    foreach ($targetIPsWithRules as $targetIP => $rules) {
+        // Deduplicate rules by port/protocol
+        $uniqueRules = [];
+        foreach ($rules as $rule) {
+            $key = $rule['port'] . '_' . $rule['protocol'];
+            $uniqueRules[$key] = $rule;
+        }
+
+        $safeIP = str_replace('.', '_', $targetIP);
+        $playbook .= "    - name: Add rich rules for {$targetIP}\n";
+        $playbook .= "      ansible.posix.firewalld:\n";
+        $playbook .= "        zone: {$zone}\n";
+        $playbook .= "        rich_rule: 'rule family=\"ipv4\" source address=\"{$targetIP}\" port port=\"{{ item.port }}\" protocol=\"{{ item.proto }}\" accept'\n";
+        $playbook .= "        permanent: true\n";
+        $playbook .= "        state: enabled\n";
+        $playbook .= "      loop:\n";
+
+        foreach ($uniqueRules as $rule) {
+            $playbook .= "        - { port: \"{$rule['port']}\", proto: \"{$rule['protocol']}\" }\n";
+        }
+
+        $playbook .= "      tags:\n";
+        $playbook .= "        - {$safeIP}\n";
+        $playbook .= "\n";
+    }
+
+    $playbook .= "    - name: Reload firewalld\n";
+    $playbook .= "      ansible.builtin.command: firewall-cmd --reload\n";
+    $playbook .= "\n";
+    $playbook .= "    - name: Ensure /data/firewalld directory exists\n";
+    $playbook .= "      ansible.builtin.file:\n";
+    $playbook .= "        path: /data/firewalld\n";
+    $playbook .= "        state: directory\n";
+    $playbook .= "        mode: '0755'\n";
+    $playbook .= "\n";
+    $playbook .= "    - name: Dump active firewalld rules\n";
+    $playbook .= "      ansible.builtin.command: >\n";
+    $playbook .= "        firewall-cmd --list-all-zones\n";
+    $playbook .= "      register: firewalld_rules\n";
+    $playbook .= "\n";
+    $playbook .= "    - name: Write rules dump to timestamped file\n";
+    $playbook .= "      ansible.builtin.copy:\n";
+    $playbook .= "        content: \"{{ firewalld_rules.stdout }}\"\n";
+    $playbook .= "        dest: \"/data/firewalld/firewalld-rules-{{ ansible_date_time.iso8601_basic[:12] }}.txt\"\n";
+    $playbook .= "        mode: '0644'\n";
+
+    return $playbook;
+}
+
 // Check if file is uploaded
 if (!isset($_SESSION['uploaded_file'])) {
     $_SESSION['message'] = 'Please upload a file first.';
@@ -255,6 +378,7 @@ $searchTerm = '';
 $errorMessage = '';
 $firewallRules = [];
 $firewallCopyCommands = [];
+$ansiblePlaybook = '';
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['search_term'])) {
     $searchTerm = trim($_POST['search_term']);
@@ -272,6 +396,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['search_term'])) {
 
             // Generate firewall copy commands
             $firewallCopyCommands = generateFirewallCopyCommands($searchResults, $firewallRules);
+
+            // Generate Ansible playbook
+            $ansiblePlaybook = generateAnsiblePlaybook($searchResults, $firewallRules);
         } catch (Exception $e) {
             $errorMessage = $e->getMessage();
         }
@@ -678,6 +805,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['search_term'])) {
                 <p style="color: #666; margin-top: 10px;">Copy rules from IPs with existing firewall rules to other IPs in the same row:</p>
                 <div class="command-block">
                     <pre><?= htmlspecialchars(implode("\n", $firewallCopyCommands)) ?></pre>
+                </div>
+            </div>
+        <?php endif; ?>
+
+        <?php if (!empty($ansiblePlaybook)): ?>
+            <div class="firewall-commands">
+                <div class="commands-header">🤖 Ansible Playbook</div>
+                <p style="color: #666; margin-top: 10px;">Run this playbook to add firewall rules. Use tags to target specific IPs (e.g., <code>ansible-playbook playbook.yml --tags 192_168_1_1</code>):</p>
+                <div class="command-block">
+                    <pre><?= htmlspecialchars($ansiblePlaybook) ?></pre>
                 </div>
             </div>
         <?php endif; ?>
