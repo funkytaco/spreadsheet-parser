@@ -55,31 +55,18 @@ function parseFirewallRules($filePath = '/var/www/html/firewall-rules.txt') {
 }
 
 /**
- * Get all IPv4 addresses from entire spreadsheet
+ * Get all IPv4 addresses from search results only
  */
-function getAllIPsFromSpreadsheet($filepath) {
+function getIPsFromSearchResults($searchResults) {
     $ips = [];
 
-    try {
-        $spreadsheet = IOFactory::load($filepath);
-
-        foreach ($spreadsheet->getAllSheets() as $sheet) {
-            $highestRow = $sheet->getHighestRow();
-
-            for ($row = 1; $row <= $highestRow; $row++) {
-                $columnIterator = $sheet->getRowIterator($row)->current()->getCellIterator();
-                $columnIterator->setIterateOnlyExistingCells(false);
-
-                foreach ($columnIterator as $cell) {
-                    $cellValue = trim((string)$cell->getValue());
-                    if (isIPv4($cellValue)) {
-                        $ips[$cellValue] = true;
-                    }
-                }
+    foreach ($searchResults as $result) {
+        foreach ($result['row_data'] as $cellValue) {
+            $cellValue = trim((string)$cellValue);
+            if (isIPv4($cellValue)) {
+                $ips[$cellValue] = true;
             }
         }
-    } catch (Exception $e) {
-        // Ignore errors
     }
 
     return array_keys($ips);
@@ -203,10 +190,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['search_term'])) {
         try {
             $searchResults = searchSpreadsheet($filepath, $searchTerm);
 
-            // Get firewall rules and match with IPs in spreadsheet
+            // Get firewall rules and match with IPs in search results only
             $allFirewallRules = parseFirewallRules();
-            $spreadsheetIPs = getAllIPsFromSpreadsheet($filepath);
-            $firewallRules = matchFirewallRules($allFirewallRules, $spreadsheetIPs);
+            $searchResultIPs = getIPsFromSearchResults($searchResults);
+            $firewallRules = matchFirewallRules($allFirewallRules, $searchResultIPs);
         } catch (Exception $e) {
             $errorMessage = $e->getMessage();
         }
@@ -552,7 +539,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['search_term'])) {
 
         <?php if (!empty($firewallRules)): ?>
             <div class="firewall-rules">
-                <div class="firewall-header">🔥 Firewall Rules (Matched IPs from Spreadsheet)</div>
+                <div class="firewall-header">🔥 Firewall Rules (Matched IPs from Search Results)</div>
                 <table class="firewall-table">
                     <thead>
                         <tr>
