@@ -1,0 +1,18 @@
+version: '3.8'
+
+services:
+  php-spreadsheet:
+    build:
+      context: .
+      dockerfile: Containerfile
+    container_name: spreadsheet-parser
+    ports:
+      - "8080:80"
+    volumes:
+      - ./public:/var/www/html/public
+      - ./uploads:/var/www/html/uploads
+      - ./composer.json:/var/www/html/composer.json
+    environment:
+      - APACHE_RUN_USER=apache
+      - APACHE_RUN_GROUP=apache
+    restart: unless-stopped
