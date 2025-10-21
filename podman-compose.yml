@@ -15,4 +15,7 @@ services:
     environment:
       - APACHE_RUN_USER=apache
       - APACHE_RUN_GROUP=apache
+    dns:
+      - 8.8.8.8
+      - 8.8.4.4
     restart: unless-stopped

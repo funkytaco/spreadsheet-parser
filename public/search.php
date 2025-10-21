@@ -4,6 +4,102 @@ require_once __DIR__ . '/../vendor/autoload.php';
 
 use PhpOffice\PhpSpreadsheet\IOFactory;
 
+/**
+ * Check if a string is a valid IPv4 address
+ */
+function isIPv4($value) {
+    return filter_var($value, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false;
+}
+
+/**
+ * Perform reverse DNS lookup on an IP address
+ */
+function reverseDNSLookup($ip) {
+    $hostname = @gethostbyaddr($ip);
+    // gethostbyaddr returns the IP itself if lookup fails
+    return ($hostname !== $ip) ? $hostname : null;
+}
+
+/**
+ * Parse firewall rules from exported file
+ */
+function parseFirewallRules($filePath = '/var/www/html/firewall-rules.txt') {
+    $rules = [];
+
+    if (!file_exists($filePath)) {
+        return $rules;
+    }
+
+    $content = file_get_contents($filePath);
+    $currentZone = null;
+
+    foreach (explode("\n", $content) as $line) {
+        // Detect zone
+        if (preg_match('/^(\w+)/', $line, $matches)) {
+            $currentZone = $matches[1];
+        }
+
+        // Parse rich rules
+        if (preg_match('/rule family="ipv4" source address="([^"]+)" port port="([^"]+)" protocol="([^"]+)" (accept|reject|drop)/', $line, $matches)) {
+            $rules[] = [
+                'zone' => $currentZone,
+                'source_ip' => $matches[1],
+                'port' => $matches[2],
+                'protocol' => strtoupper($matches[3]),
+                'action' => strtoupper($matches[4])
+            ];
+        }
+    }
+
+    return $rules;
+}
+
+/**
+ * Get all IPv4 addresses from entire spreadsheet
+ */
+function getAllIPsFromSpreadsheet($filepath) {
+    $ips = [];
+
+    try {
+        $spreadsheet = IOFactory::load($filepath);
+
+        foreach ($spreadsheet->getAllSheets() as $sheet) {
+            $highestRow = $sheet->getHighestRow();
+
+            for ($row = 1; $row <= $highestRow; $row++) {
+                $columnIterator = $sheet->getRowIterator($row)->current()->getCellIterator();
+                $columnIterator->setIterateOnlyExistingCells(false);
+
+                foreach ($columnIterator as $cell) {
+                    $cellValue = trim((string)$cell->getValue());
+                    if (isIPv4($cellValue)) {
+                        $ips[$cellValue] = true;
+                    }
+                }
+            }
+        }
+    } catch (Exception $e) {
+        // Ignore errors
+    }
+
+    return array_keys($ips);
+}
+
+/**
+ * Filter firewall rules by IPs found in spreadsheet
+ */
+function matchFirewallRules($rules, $spreadsheetIPs) {
+    $matched = [];
+
+    foreach ($rules as $rule) {
+        if (in_array($rule['source_ip'], $spreadsheetIPs)) {
+            $matched[] = $rule;
+        }
+    }
+
+    return $matched;
+}
+
 // Check if file is uploaded
 if (!isset($_SESSION['uploaded_file'])) {
     $_SESSION['message'] = 'Please upload a file first.';
@@ -45,6 +141,7 @@ function searchSpreadsheet($filepath, $searchTerm) {
                 $rowData = [];
                 $rowHasMatch = false;
                 $matchingColumns = [];
+                $dnsLookups = [];
 
                 // Get all cells in the row
                 $columnIterator = $sheet->getRowIterator($row)->current()->getCellIterator();
@@ -61,6 +158,12 @@ function searchSpreadsheet($filepath, $searchTerm) {
                         $matchingColumns[] = $colIndex;
                     }
 
+                    // Check if cell value is an IPv4 address and perform reverse DNS lookup
+                    if (isIPv4(trim($cellValue))) {
+                        $hostname = reverseDNSLookup(trim($cellValue));
+                        $dnsLookups[$colIndex] = $hostname;
+                    }
+
                     $colIndex++;
                 }
 
@@ -71,7 +174,8 @@ function searchSpreadsheet($filepath, $searchTerm) {
                         'sheet_index' => $sheetIndex,
                         'row_number' => $row,
                         'row_data' => $rowData,
-                        'matching_columns' => $matchingColumns
+                        'matching_columns' => $matchingColumns,
+                        'dns_lookups' => $dnsLookups
                     ];
                 }
             }
@@ -88,6 +192,7 @@ function searchSpreadsheet($filepath, $searchTerm) {
 $searchResults = null;
 $searchTerm = '';
 $errorMessage = '';
+$firewallRules = [];
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['search_term'])) {
     $searchTerm = trim($_POST['search_term']);
@@ -97,6 +202,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['search_term'])) {
     } else {
         try {
             $searchResults = searchSpreadsheet($filepath, $searchTerm);
+
+            // Get firewall rules and match with IPs in spreadsheet
+            $allFirewallRules = parseFirewallRules();
+            $spreadsheetIPs = getAllIPsFromSpreadsheet($filepath);
+            $firewallRules = matchFirewallRules($allFirewallRules, $spreadsheetIPs);
         } catch (Exception $e) {
             $errorMessage = $e->getMessage();
         }
@@ -260,6 +370,80 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['search_term'])) {
             padding: 40px;
             color: #666;
         }
+        .dns-result {
+            display: block;
+            font-size: 11px;
+            color: #28a745;
+            margin-top: 4px;
+            font-weight: 500;
+        }
+        .dns-result::before {
+            content: "🌐 ";
+        }
+        .dns-failed {
+            color: #999;
+        }
+        .dns-failed::before {
+            content: "🔍 ";
+        }
+        .firewall-rules {
+            background: white;
+            border-radius: 10px;
+            box-shadow: 0 10px 40px rgba(0,0,0,0.2);
+            padding: 30px;
+            margin-top: 20px;
+        }
+        .firewall-header {
+            color: #333;
+            font-size: 20px;
+            margin-bottom: 15px;
+            font-weight: 600;
+        }
+        .firewall-table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 15px;
+        }
+        .firewall-table th {
+            background: #28a745;
+            color: white;
+            padding: 12px;
+            text-align: left;
+            font-weight: 600;
+            border-bottom: 2px solid #218838;
+        }
+        .firewall-table td {
+            padding: 12px;
+            border-bottom: 1px solid #e0e0e0;
+            color: #333;
+        }
+        .firewall-table tr:hover {
+            background: #f8f9ff;
+        }
+        .fw-ip {
+            font-family: 'Courier New', monospace;
+            color: #667eea;
+            font-weight: 600;
+        }
+        .fw-port {
+            font-family: 'Courier New', monospace;
+            color: #e83e8c;
+        }
+        .fw-protocol {
+            background: #e7f3ff;
+            padding: 2px 6px;
+            border-radius: 3px;
+            font-size: 11px;
+            font-weight: 600;
+        }
+        .fw-action {
+            background: #d4edda;
+            color: #155724;
+            padding: 2px 6px;
+            border-radius: 3px;
+            font-size: 11px;
+            font-weight: 600;
+        }
     </style>
 </head>
 <body>
@@ -347,6 +531,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['search_term'])) {
                                                 <?php else: ?>
                                                     <?= htmlspecialchars($cell) ?>
                                                 <?php endif; ?>
+
+                                                <?php if (array_key_exists($index, $result['dns_lookups'] ?? [])): ?>
+                                                    <?php if ($result['dns_lookups'][$index] !== null): ?>
+                                                        <span class="dns-result"><?= htmlspecialchars($result['dns_lookups'][$index]) ?></span>
+                                                    <?php else: ?>
+                                                        <span class="dns-result dns-failed">No reverse DNS</span>
+                                                    <?php endif; ?>
+                                                <?php endif; ?>
                                             </td>
                                         <?php endforeach; ?>
                                     </tr>
@@ -355,6 +547,34 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['search_term'])) {
                         </div>
                     </div>
                 <?php endforeach; ?>
+            </div>
+        <?php endif; ?>
+
+        <?php if (!empty($firewallRules)): ?>
+            <div class="firewall-rules">
+                <div class="firewall-header">🔥 Firewall Rules (Matched IPs from Spreadsheet)</div>
+                <table class="firewall-table">
+                    <thead>
+                        <tr>
+                            <th>Source IP</th>
+                            <th>Zone</th>
+                            <th>Port</th>
+                            <th>Protocol</th>
+                            <th>Action</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <?php foreach ($firewallRules as $rule): ?>
+                            <tr>
+                                <td><span class="fw-ip"><?= htmlspecialchars($rule['source_ip']) ?></span></td>
+                                <td><?= htmlspecialchars($rule['zone']) ?></td>
+                                <td><span class="fw-port"><?= htmlspecialchars($rule['port']) ?></span></td>
+                                <td><span class="fw-protocol"><?= htmlspecialchars($rule['protocol']) ?></span></td>
+                                <td><span class="fw-action"><?= htmlspecialchars($rule['action']) ?></span></td>
+                            </tr>
+                        <?php endforeach; ?>
+                    </tbody>
+                </table>
             </div>
         <?php endif; ?>
     </div>
