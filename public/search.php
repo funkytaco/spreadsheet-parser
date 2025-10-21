@@ -87,6 +87,80 @@ function matchFirewallRules($rules, $spreadsheetIPs) {
     return $matched;
 }
 
+/**
+ * Generate firewall-cmd commands to copy rules from one IP to another within each row
+ */
+function generateFirewallCopyCommands($searchResults, $firewallRules) {
+    $commands = [];
+
+    // Create a map of IP -> rules
+    $rulesByIP = [];
+    foreach ($firewallRules as $rule) {
+        $rulesByIP[$rule['source_ip']][] = $rule;
+    }
+
+    // For each search result row
+    foreach ($searchResults as $result) {
+        // Get all IPs in this row
+        $ipsInRow = [];
+        foreach ($result['row_data'] as $cellValue) {
+            $cellValue = trim((string)$cellValue);
+            if (isIPv4($cellValue)) {
+                $ipsInRow[] = $cellValue;
+            }
+        }
+
+        // Skip if less than 2 IPs in the row
+        if (count($ipsInRow) < 2) {
+            continue;
+        }
+
+        // Find IPs with rules and IPs without rules
+        $ipsWithRules = [];
+        $ipsWithoutRules = [];
+
+        foreach ($ipsInRow as $ip) {
+            if (isset($rulesByIP[$ip]) && !empty($rulesByIP[$ip])) {
+                $ipsWithRules[] = $ip;
+            } else {
+                $ipsWithoutRules[] = $ip;
+            }
+        }
+
+        // Skip if no IPs with rules or no IPs without rules
+        if (empty($ipsWithRules) || empty($ipsWithoutRules)) {
+            continue;
+        }
+
+        // Generate commands for each source IP with rules
+        foreach ($ipsWithRules as $sourceIP) {
+            foreach ($ipsWithoutRules as $targetIP) {
+                $commands[] = "# Copy rules from {$sourceIP} to {$targetIP}";
+
+                foreach ($rulesByIP[$sourceIP] as $rule) {
+                    $zone = $rule['zone'];
+                    $port = $rule['port'];
+                    $protocol = strtolower($rule['protocol']);
+                    $action = strtolower($rule['action']);
+
+                    $cmd = "firewall-cmd --zone={$zone} --add-rich-rule='rule family=\"ipv4\" source address=\"{$targetIP}\" port port=\"{$port}\" protocol=\"{$protocol}\" {$action}'";
+                    $commands[] = $cmd;
+                }
+
+                $commands[] = ""; // Empty line for readability
+            }
+        }
+    }
+
+    // Add reload command if there are any commands
+    if (!empty($commands)) {
+        $commands[] = "# Reload firewall to apply changes";
+        $commands[] = "firewall-cmd --reload";
+    }
+
+    return $commands;
+}
+
 // Check if file is uploaded
 if (!isset($_SESSION['uploaded_file'])) {
     $_SESSION['message'] = 'Please upload a file first.';
@@ -180,6 +254,7 @@ $searchResults = null;
 $searchTerm = '';
 $errorMessage = '';
 $firewallRules = [];
+$firewallCopyCommands = [];
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['search_term'])) {
     $searchTerm = trim($_POST['search_term']);
@@ -194,6 +269,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['search_term'])) {
             $allFirewallRules = parseFirewallRules();
             $searchResultIPs = getIPsFromSearchResults($searchResults);
             $firewallRules = matchFirewallRules($allFirewallRules, $searchResultIPs);
+
+            // Generate firewall copy commands
+            $firewallCopyCommands = generateFirewallCopyCommands($searchResults, $firewallRules);
         } catch (Exception $e) {
             $errorMessage = $e->getMessage();
         }
@@ -431,6 +509,35 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['search_term'])) {
             font-size: 11px;
             font-weight: 600;
         }
+        .firewall-commands {
+            background: white;
+            border-radius: 10px;
+            box-shadow: 0 10px 40px rgba(0,0,0,0.2);
+            padding: 30px;
+            margin-top: 20px;
+        }
+        .commands-header {
+            color: #333;
+            font-size: 20px;
+            margin-bottom: 15px;
+            font-weight: 600;
+        }
+        .command-block {
+            background: #2d2d2d;
+            border-radius: 5px;
+            padding: 20px;
+            overflow-x: auto;
+            font-family: 'Courier New', monospace;
+            font-size: 13px;
+            line-height: 1.6;
+            color: #f8f8f2;
+            margin-top: 15px;
+        }
+        .command-block pre {
+            margin: 0;
+            white-space: pre-wrap;
+            word-wrap: break-word;
+        }
     </style>
 </head>
 <body>
@@ -562,6 +669,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['search_term'])) {
                         <?php endforeach; ?>
                     </tbody>
                 </table>
+            </div>
+        <?php endif; ?>
+
+        <?php if (!empty($firewallCopyCommands)): ?>
+            <div class="firewall-commands">
+                <div class="commands-header">📋 Firewall Rule Copy Commands</div>
+                <p style="color: #666; margin-top: 10px;">Copy rules from IPs with existing firewall rules to other IPs in the same row:</p>
+                <div class="command-block">
+                    <pre><?= htmlspecialchars(implode("\n", $firewallCopyCommands)) ?></pre>
+                </div>
             </div>
         <?php endif; ?>
     </div>
